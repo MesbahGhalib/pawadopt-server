@@ -18,6 +18,7 @@ const { startShelterReminderWorker } = require("./utils/shelterReminders");
 const installShelterOperations = require("./utils/shelterOperations");
 const { installSimilarPetAlerts } = require("./utils/similarPetAlerts");
 const { accessWorkspace, canManageListing } = require("./utils/shelterAccess");
+const { installPetAssistant } = require("./utils/petAssistant");
 
 const isValidObjectId = (id) => typeof id === "string" && ObjectId.isValid(id);
 const httpError = (status, message) => Object.assign(new Error(message), { status });
@@ -82,6 +83,7 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
     const app = express();
     app.locals.firebaseAuth = firebaseAuth;
     app.use(cors({ origin: allowedOrigins, credentials: true }));
+    installPetAssistant(app);
     app.get("/", (req, res) => res.send("PawAdopt server is running."));
     const db = client.db(dbName);
     const usersCollection = db.collection("users");

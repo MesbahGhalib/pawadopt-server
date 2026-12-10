@@ -130,6 +130,8 @@ npm start
 
 The server is deployed on Render. MongoDB credentials, JWT secret, client URL, and DNS settings are stored as environment variables in the Render dashboard.
 
+The public chat assistant uses `GEMINI_API_KEY` in the server environment. Its default model is `gemini-3.1-flash-lite`. Set `GEMINI_MODEL` to use another Gemini text model that supports structured responses. The browser calls `POST /assistant/chat`. The server sends the question and up to four previous exchanges to Google, and does not store transcripts in MongoDB. The rest of the API can run without a Gemini key.
+
 ## Bangladesh pet services marketplace
 
 The client exposes `/services` for discovery and `/dashboard/marketplace` for customer requests and provider tools. A provider signs in with a verified Firebase email, submits an offer, and an operator reviews it before publication. Set `MARKETPLACE_REVIEWER_UIDS` to a comma-separated list of trusted Firebase account UIDs to enable the operator's **Review listings** tab. The reviewer should check the business identity, contact, and service claims. The reviewer cannot publish their own listing.
