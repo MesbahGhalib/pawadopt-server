@@ -3,6 +3,7 @@ const { z } = require("zod");
 const { canManageListing } = require("./shelterAccess");
 const { reviewing, isReviewAction, reviewTransition } = require("./adoptionRules");
 const { buildCarePack, checkInSchedule, installAdoptionCare, packUrl } = require("./adoptionCare");
+const { offerMeeting, installMeetingBooking, slotKey, checkExistingMeetings, interviewReminder } = require("./meetingBooking");
 
 const titles = { pending: "Submitted", screening: "Screening", interview: "Meet & greet",
   approved: "Approved", adopted: "Adopted", rejected: "Rejected", cancelled: "Withdrawn" };
@@ -31,6 +32,26 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
     ? "/dashboard/team?workspace=" + request.workspaceId + "&application=" + request._id
     : "/dashboard/my-listings";
   installAdoptionCare(app, { requests, pets, workspaces, verifyToken, client, notifications, staffUrl });
+  installMeetingBooking(app, { client, requests, verifyToken, notifications, requestUrl, staffUrl });
+
+  app.post("/adoption-requests/:id/accept-agreement", verifyToken, async (req, res) => {
+    if (!req.decoded.emailVerified || !req.decoded.uid) return res.sendStatus(403);
+    if (!ObjectId.isValid(req.params.id) || !z.uuid().safeParse(req.body?.version).success || req.body?.accept !== true) return res.sendStatus(400);
+    const filter = { _id: new ObjectId(req.params.id), requesterEmail: req.decoded.email, "agreement.version": req.body.version };
+    await client.withSession((session) => session.withTransaction(async () => {
+      const request = await requests.findOneAndUpdate({ ...filter, status: "approved", "agreement.acceptedAt": null }, {
+        $set: { "agreement.acceptedAt": new Date(), "agreement.acceptedBy": req.decoded.email, "agreement.acceptedUid": req.decoded.uid },
+      }, { session });
+      if (!request) {
+        if (await requests.countDocuments({ ...filter, "agreement.acceptedUid": req.decoded.uid }, { session })) return;
+        throw fail(409, "This agreement is unavailable. Refresh your application.");
+      }
+      const notice = { title: "Adoption agreement accepted", message: "The dated agreement for " + request.petName + " is ready to download." };
+      await notifications.add([{ ...notice, email: request.requesterEmail, path: requestUrl(request._id) },
+        { ...notice, email: request.assignee?.email || request.ownerEmail, path: staffUrl(request) }], session);
+    }));
+    return res.sendStatus(204);
+  });
 
   app.post("/adoption-requests/:id/reschedule", verifyToken, async (req, res) => {
     const note = text(500).safeParse(req.body?.note);
@@ -52,13 +73,17 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
 
   app.patch("/adoption-requests/:id/:action", verifyToken, async (req, res, next) => {
     const { id, action } = req.params;
-    if (!isReviewAction(action) && !["assign", "note", "follow-up", "follow-up-done", "care-pack", "check-in-done"].includes(action)) return next();
+    if (!isReviewAction(action) && !["assign", "note", "follow-up", "follow-up-done", "care-pack", "check-in-done", "offer-meeting"].includes(action)) return next();
     if (!ObjectId.isValid(id)) return res.sendStatus(400);
     const requestId = new ObjectId(id);
     await client.withSession((session) => session.withTransaction(async () => {
       const { request, pet } = await loadManaged(requestId, req.decoded, session);
       const now = new Date();
       const packContext = { request, pet, actor: req.decoded, workspaces, now, session };
+      if (action === "offer-meeting") {
+        await offerMeeting({ requests, request, input: req.body, session, notifications, now, path: requestUrl(requestId) });
+        return;
+      }
       if (action === "care-pack") {
         if (request.status !== "adopted") throw fail(409, "Complete the handover before sending the care pack.");
         const carePack = await buildCarePack(req.body, packContext);
@@ -133,12 +158,20 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
         const parsed = interview.safeParse(req.body);
         if (!parsed.success || new Date(parsed.data.at) <= now) throw fail(400, "Enter a future interview date and meeting location.");
         changes.interview = { at: new Date(parsed.data.at), location: parsed.data.location };
+        if (request.workspaceId) {
+          await checkExistingMeetings(requests, request, [changes.interview.at], session);
+          changes.heldMeetingKeys = [slotKey(request.workspaceId, changes.interview.at)];
+        }
       }
       if (transition.pet === "reserve") {
         const reserved = await pets.updateOne({ _id: pet._id, status: "available" },
           { $set: { status: "reserved", reservedRequestId: requestId, updatedAt: now } }, { session });
         if (!reserved.modifiedCount) throw fail(409, "Another application already has this pet reserved.");
         changes.decidedAt = now;
+        const shelter = request.workspaceId && await workspaces.findOne({ _id: request.workspaceId }, { session });
+        if (shelter?.agreementTemplate) changes.agreement = {
+          ...shelter.agreementTemplate, issuedAt: now, shelter: shelter.name, petName: request.petName,
+        };
       }
       if (transition.pet === "release") {
         const released = await pets.updateOne({ _id: pet._id, status: "reserved", reservedRequestId: requestId },
@@ -146,6 +179,7 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
         if (!released.modifiedCount) throw fail(409, "This adoption can no longer be withdrawn.");
       }
       if (transition.pet === "handover") {
+        if (request.agreement && !request.agreement.acceptedAt) throw fail(409, "The adopter must accept the agreement before handover.");
         if (!checklist.safeParse(req.body).success) throw fail(400, "Confirm the handover and care instructions.");
         const placed = await pets.updateOne({ _id: pet._id, status: "reserved", reservedRequestId: requestId },
           { $set: { status: "adopted", updatedAt: now }, $unset: { reservedRequestId: "" } }, { session });
@@ -165,6 +199,7 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
         const others = await requests.find(remaining, { session, projection: { requesterEmail: 1 } }).toArray();
         await requests.updateMany(remaining, {
           $set: { status: "rejected", decidedAt: now },
+          $unset: { heldMeetingKeys: "", meetingOffer: "" },
           $push: { timeline: { status: "rejected", at: now } },
         }, { session });
         await notifications.add(others.map(({ requesterEmail, _id }) => ({
@@ -175,7 +210,8 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
       }
       await requests.updateOne({ _id: requestId, status: request.status }, {
         $set: changes,
-        $unset: { rescheduleRequest: "" },
+        $unset: { rescheduleRequest: "", ...(action !== "screen" && { meetingOffer: "" }),
+          ...(action !== "screen" && !changes.heldMeetingKeys && { heldMeetingKeys: "" }) },
         $push: { timeline: { status, at: now, ...(changes.interview && { interview: changes.interview }) } },
       }, { session });
       await notifications.cancelReminder(requestId, session);
@@ -183,13 +219,7 @@ function installAdoptionWorkflow(app, { client, db, verifyToken, notifications }
         email: request.requesterEmail, title: "Adoption update: " + titles[status],
         message: changes.carePack ? "Your adoption care pack is ready for " + request.petName + "." : "Your application for " + request.petName + " was updated.",
         path: changes.carePack ? packUrl(requestId) : requestUrl(requestId),
-      }, ...(changes.interview ? [{
-        email: request.requesterEmail, title: "Meet & greet reminder",
-        message: "Your meet & greet for " + request.petName + " is coming up.", path: requestUrl(requestId),
-        reminderFor: requestId, reminderKind: "interview",
-        deliverAt: new Date(Math.max(now.getTime() + 1000, changes.interview.at.getTime() - 86400000)),
-        expiresAt: changes.interview.at,
-      }] : [])], session);
+      }, ...(changes.interview ? [interviewReminder(request, changes.interview, requestUrl(requestId), now)] : [])], session);
     }));
     return res.sendStatus(204);
   });

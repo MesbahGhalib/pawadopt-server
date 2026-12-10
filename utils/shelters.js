@@ -71,7 +71,7 @@ async function installShelters(app, { db, firebaseAuth, clientUrl, notifications
   });
 
   const router = express.Router();
-  router.use(express.json({ limit: "16kb" }));
+  router.use(express.json({ limit: "40kb" }));
 
   router.get("/public/:id", async (req, res) => {
     res.set("Cache-Control", "no-store");
@@ -115,6 +115,7 @@ async function installShelters(app, { db, firebaseAuth, clientUrl, notifications
         manualProUntil: workspace.manualProUntil,
         pilotRequested: Boolean(workspace.pilotRequestedAt),
         applicationForm: workspace.applicationForm,
+        agreementTemplate: workspace.agreementTemplate,
         nameBn: workspace.nameBn, descriptionBn: workspace.descriptionBn,
       },
     });
@@ -250,6 +251,13 @@ async function installShelters(app, { db, firebaseAuth, clientUrl, notifications
     res.sendStatus(204);
   });
 
+  router.put("/agreement-template", async (req, res) => {
+    const body = req.body?.text;
+    if (typeof body !== "string" || body.length > 8000) return res.status(400).json({ message: "Enter up to 8,000 characters." });
+    const template = body.trim() ? { text: body.trim(), version: randomUUID(), updatedAt: new Date() } : null;
+    await workspaces.updateOne({ _id: req.workspace._id }, { $set: { agreementTemplate: template } });
+    res.sendStatus(204);
+  });
   router.put("/application-form", async (req, res) => {
     if (!hasPro(req.workspace)) return res.status(403).json({ message: "Shelter Pro is required." });
     const questions = req.body?.questions;

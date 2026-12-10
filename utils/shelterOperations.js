@@ -4,6 +4,7 @@ const { parse, stringify } = require("./shelterCsv");
 const { z } = require("zod");
 const { accessWorkspace } = require("./shelterAccess");
 const { hasPro } = require("./shelters");
+const { installFosterExpenses } = require("./fosterExpenses");
 
 const foster = z.object({ caregiver: z.string().trim().min(2).max(100), available: z.boolean(), notes: z.string().trim().max(500).default("") });
 const optionalDate = z.union([z.iso.date(), z.literal("")]);
@@ -20,7 +21,7 @@ function imageType(buffer) {
   return null;
 }
 
-async function installShelterOperations(app, { db, client, verifyToken, cleanPetData }) {
+async function installShelterOperations(app, { db, client, verifyToken, cleanPetData, notifyMatches }) {
   const photos = db.collection("petPhotos");
   const pets = db.collection("pets");
   const workspaces = db.collection("shelterWorkspaces");
@@ -87,7 +88,10 @@ async function installShelterOperations(app, { db, client, verifyToken, cleanPet
       sample: listings.filter(Boolean).slice(0, 10).map(({ petName, species }) => ({ petName, species })),
     });
     if (errors.length) return res.status(400).json({ message: errors.slice(0, 5).map(({ row, message }) => "Row " + row + ": " + message).join(" ") });
-    await client.withSession((session) => session.withTransaction(() => pets.insertMany(listings, { session })));
+    await client.withSession((session) => session.withTransaction(async () => {
+      await pets.insertMany(listings, { session });
+      await notifyMatches(listings, session);
+    }));
     return res.status(201).json({ imported: listings.length });
   });
   router.get("/:workspaceId/export", async (req, res) => {
@@ -154,6 +158,7 @@ async function installShelterOperations(app, { db, client, verifyToken, cleanPet
       { $set: { ...parsed.data, careUpdatedAt: new Date() } });
     return res.sendStatus(result.matchedCount ? 204 : 404);
   });
+  await installFosterExpenses(app, router, { db, client, verifyToken, imageType });
   app.use("/shelter-tools", router);
 }
 

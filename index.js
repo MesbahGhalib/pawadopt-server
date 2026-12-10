@@ -16,6 +16,7 @@ const { active, reviewing } = require("./utils/adoptionRules");
 const { installNotifications, startEmailWorker } = require("./utils/adoptionNotifications");
 const { startShelterReminderWorker } = require("./utils/shelterReminders");
 const installShelterOperations = require("./utils/shelterOperations");
+const { installSimilarPetAlerts } = require("./utils/similarPetAlerts");
 const { accessWorkspace, canManageListing } = require("./utils/shelterAccess");
 
 const isValidObjectId = (id) => typeof id === "string" && ObjectId.isValid(id);
@@ -94,7 +95,8 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
     app.use(express.json());
     app.use(cookieParser());
     await installMarketplace(app, { db, client, verifyToken });
-    await installShelterOperations(app, { db, client, verifyToken, cleanPetData });
+    const notifyMatches = await installSimilarPetAlerts(app, { db, client, verifyToken, notifications });
+    await installShelterOperations(app, { db, client, verifyToken, cleanPetData, notifyMatches });
 
     await usersCollection.createIndex({ email: 1 }, { unique: true });
     await petsCollection.createIndex({ ownerEmail: 1 });
@@ -102,6 +104,7 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
     await petsCollection.createIndex({ species: 1 });
     await petsCollection.createIndex({ workspaceId: 1, createdAt: -1 });
     await adoptionRequestsCollection.createIndex({ requesterEmail: 1 });
+    await adoptionRequestsCollection.createIndex({ heldMeetingKeys: 1 }, { unique: true, sparse: true });
     await adoptionRequestsCollection.createIndex({ ownerEmail: 1, status: 1 });
     await adoptionRequestsCollection.createIndex({ petId: 1, requesterEmail: 1 });
     await adoptionRequestsCollection.createIndex({ workspaceId: 1, status: 1, requestDate: -1, _id: -1 });
@@ -293,7 +296,11 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
       newPet.createdAt = new Date();
       newPet.updatedAt = new Date();
 
-      const result = await petsCollection.insertOne(newPet);
+      const result = await client.withSession((session) => session.withTransaction(async () => {
+        const inserted = await petsCollection.insertOne(newPet, { session });
+        await notifyMatches([newPet], session);
+        return inserted;
+      }));
       res.status(201).send(result);
     });
 
@@ -339,7 +346,8 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
         if (!pet) throw httpError(404, "Pet not found");
         if (!(await canManageListing(workspaces, pet, req.decoded, { session }))) throw httpError(403, "Forbidden access");
         if (pet.status !== "available") throw httpError(409, "Reserved and adopted listings are kept as adoption records.");
-        await adoptionRequestsCollection.deleteMany({ petId: String(pet._id) }, { session });
+        // Issued agreements remain available from the adopter's history and the shelter inbox.
+        await adoptionRequestsCollection.deleteMany({ petId: String(pet._id), agreement: { $exists: false } }, { session });
         await wishlistsCollection.deleteMany({ petId: String(pet._id) }, { session });
         return petsCollection.deleteOne({ _id: pet._id }, { session });
       }));
@@ -457,10 +465,12 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
 
     app.get("/my-requests", verifyToken, async (req, res) => {
       const email = req.decoded.email;
+      res.set("Cache-Control", "private, no-store");
 
       const result = await adoptionRequestsCollection
         .find({ requesterEmail: email }, { projection: {
-          privateNotes: 0, assignee: 0, followUpAt: 0, "checkIns.handledAt": 0,
+          privateNotes: 0, assignee: 0, followUpAt: 0, heldMeetingKeys: 0, "checkIns.handledAt": 0,
+          ...(req.decoded.emailVerified ? { "agreement.acceptedUid": 0 } : { agreement: 0, meetingOffer: 0 }),
           "carePack.instructions": 0, "carePack.instructionsBn": 0, "carePack.healthNotes": 0,
           "carePack.contact": 0, "carePack.brand": 0, "carePack.brandBn": 0, "carePack.vaccinationStatus": 0,
         } })
@@ -482,7 +492,8 @@ async function createApp({ client, dbName, firebaseAuth, allowedOrigins }) {
       const result = await client.withSession((session) => session.withTransaction(async () => {
         const updated = await adoptionRequestsCollection.updateOne({
           _id: requestId, requesterEmail: email, status: { $in: reviewing },
-        }, { $set: { status: "cancelled" }, $push: { timeline: { status: "cancelled", at: new Date() } } }, { session });
+        }, { $set: { status: "cancelled" }, $unset: { meetingOffer: "", heldMeetingKeys: "" },
+          $push: { timeline: { status: "cancelled", at: new Date() } } }, { session });
         if (updated.modifiedCount) await notifications.cancelReminder(requestId, session);
         return updated;
       }));

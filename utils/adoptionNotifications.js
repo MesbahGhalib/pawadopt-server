@@ -65,7 +65,8 @@ function startEmailWorker(db, frontend) {
             headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json", "Idempotency-Key": String(job._id) },
             body: JSON.stringify({
               from: NOTIFICATION_FROM, to: [job.email], subject: job.title,
-              text: job.message + "\n\n" + new URL(job.path, frontend).href,
+              text: job.message + "\n\n" + new URL(job.path, frontend).href +
+                (job.managePath ? "\n\nManage or unsubscribe from this alert: " + new URL(job.managePath, frontend).href : ""),
             }),
           });
           if (!result.ok) throw new Error("Email provider returned HTTP " + result.status);
